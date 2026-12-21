@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.IO;
@@ -60,6 +61,9 @@ namespace Keewano.Internal
         private Uri m_ceRegPoint;
 
         private volatile UserConsentState m_userConsentState;
+
+        //Stopwatch timestamp before which nothing is uploaded, set by a throttled send. Send thread only.
+        long m_throttledUntil;
 
         internal KEventDispatcher(string workingDirectory, string endpoint, string appSecret, UserConsentState userConsentState, Guid installId, Guid userId, Guid dataSessionId, uint initialTimestamp)
         {
@@ -154,7 +158,13 @@ namespace Keewano.Internal
                 bool serverReachable = sendPendingBatches(pendingBatches, ref ceMap, ct);
                 bool noWorkToDo = !serverReachable || pendingBatches.Count == 0;
 
-                bool newDataReady = m_readyToSendEvent.WaitOne(noWorkToDo ? 30_000 : 0);
+                int waitMs = noWorkToDo ? 30_000 : 0;
+                //Throttled: new data still wakes us to persist it, but sendPendingBatches uploads nothing before the end
+                long throttleRemaining = m_throttledUntil - Stopwatch.GetTimestamp();
+                if (throttleRemaining > 0)
+                    waitMs = throttleWaitMillis(throttleRemaining);
+
+                bool newDataReady = m_readyToSendEvent.WaitOne(waitMs);
 
                 if (newDataReady)
                 {
@@ -344,6 +354,10 @@ namespace Keewano.Internal
             int numSentBatches = 0;
             bool serverReachable = true;
 
+            //Skipped, not failed: a throttle that ends before the next wait is chosen must drain, not idle 30 s
+            if (Stopwatch.GetTimestamp() < m_throttledUntil)
+                return true;
+
             if (unsentBatches.Count > 0)
             {
                 KBatch b = new KBatch(m_sendingBatch.InstallId, Guid.Empty, Guid.Empty);
@@ -363,7 +377,8 @@ namespace Keewano.Internal
                     }
                     else
                     {
-                        serverReachable &= sendBatch(b, ceMap, ct);
+                        SendResult result = sendBatch(b, ceMap, out int throttleWaitMs, ct);
+                        serverReachable &= result == SendResult.Accepted;
 
                         if (serverReachable)
                         {
@@ -371,7 +386,11 @@ namespace Keewano.Internal
                             ++numSentBatches;
                         }
                         else
+                        {
+                            if (result == SendResult.Throttled)
+                                throttleUploads(throttleWaitMs, unsentBatches.Count - numSentBatches);
                             break;
+                        }
                     }
                 }
             }
@@ -380,8 +399,24 @@ namespace Keewano.Internal
             return serverReachable;
         }
 
-        bool sendBatch(KBatch b, CustomEventsMap ceMap, CancellationToken ct)
+        //Holds every upload for the wait the throttled send asked for. The batch stays on disk.
+        void throttleUploads(int waitMs, int pendingCount)
         {
+            m_throttledUntil = Stopwatch.GetTimestamp() + waitMs * Stopwatch.Frequency / 1000;
+#if UNITY_EDITOR
+            UnityEngine.Debug.Log($"[KeewanoSDK] Uploads paused for {waitMs} ms by ingress throttling; {pendingCount} batches pending.");
+#endif
+        }
+
+        //Rounded up so the thread never wakes while still throttled; capped at the 30 s idle tick
+        internal static int throttleWaitMillis(long remainingTicks)
+        {
+            return (int)Math.Min(Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency), 30_000);
+        }
+
+        SendResult sendBatch(KBatch b, CustomEventsMap ceMap, out int throttleWaitMs, CancellationToken ct)
+        {
+            throttleWaitMs = 0;
             switch (m_userConsentState)
             {
                 case UserConsentState.NotRequired:
@@ -390,31 +425,38 @@ namespace Keewano.Internal
                         if (b.CustomEventsVersion != ceMap.Version && b.CustomEventsVersion != 0)
                         {
                             bool hasMapping = KNetwork.GetCustomEventIds(m_ceRegPoint, m_appSecret,
-                                b.CustomEventsVersion, out bool needToRegister, ct);
+                                b.CustomEventsVersion, out bool needToRegister, out throttleWaitMs, ct);
+
+                            //A throttled lookup or registration holds every upload, like a throttled batch
+                            if (throttleWaitMs > 0)
+                                return SendResult.Throttled;
 
                             if (needToRegister)
                             {
 
                                 string ceFilename = getCustomEventSetFilename(b.CustomEventsVersion);
                                 if (!KSerializer.LoadFromFile(ceFilename, out CustomEventSet ceSet))
-                                    return false;
-                                hasMapping = KNetwork.RegisterCustomEvents(m_ceRegPoint, m_appSecret, ceSet, ct);
+                                    return SendResult.Unreachable;
+                                SendResult registration = KNetwork.RegisterCustomEvents(m_ceRegPoint, m_appSecret, ceSet, out throttleWaitMs, ct);
+                                if (registration == SendResult.Throttled)
+                                    return SendResult.Throttled;
+                                hasMapping = registration == SendResult.Accepted;
                             }
 
                             if (hasMapping)
                                 ceMap.Version = b.CustomEventsVersion;
                             else
-                                return false;
+                                return SendResult.Unreachable;
                         }
 
-                        return KNetwork.SendBatch(m_ingresEndPoint, m_appSecret, b, m_sendTestUserName, ct);
+                        return KNetwork.SendBatch(m_ingresEndPoint, m_appSecret, b, m_sendTestUserName, out throttleWaitMs, ct);
                     }
                 case UserConsentState.Denied:
-                    return true; //Delete the batch without actually sending
+                    return SendResult.Accepted; //Delete the batch without actually sending
                 case UserConsentState.Pending:
-                    return false; //Retry later when we have a consent
+                    return SendResult.Unreachable; //Retry later when we have a consent
                 default:
-                    return true;
+                    return SendResult.Accepted;
             }
         }
 
@@ -795,6 +837,28 @@ namespace Keewano.Internal
                 markBatchStartIfNeeded();
                 writeEventId(m_inBatch.Writer, m_frameTimestamp, eventType);
                 m_inBatch.Writer.Write(data);
+                sendIfNeeded();
+            }
+        }
+
+        //A distinct name, so an integer argument never binds to the float writer by implicit conversion
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void addEventFloat(ushort eventType, float value)
+        {
+            //KDB cannot store NaN or Infinity, so the event is dropped
+            if (float.IsNaN(value) || float.IsInfinity(value))
+            {
+#if UNITY_EDITOR
+                UnityEngine.Debug.LogError($"[KeewanoSDK] Float event parameter must be a finite number (actual: {value}). The entire event will be discarded.");
+#endif
+                return;
+            }
+
+            lock (m_swapLock)
+            {
+                markBatchStartIfNeeded();
+                writeEventId(m_inBatch.Writer, m_frameTimestamp, eventType);
+                m_inBatch.Writer.Write(value);
                 sendIfNeeded();
             }
         }

@@ -25,7 +25,7 @@ namespace Keewano.Internal
         WINDOW_OPEN = 22,
         WINDOW_CLOSE = 23,
         ITEMS_EXCHANGE = 24,
-        DAY_IN_GAME_STARTED = 25,
+        DAY_SINCE_REGISTRATION_STARTED = 25,
         COUNTRY = 26,
 
         APP_PAUSE = 28,

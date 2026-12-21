@@ -121,7 +121,7 @@ public partial class KeewanoSDK : MonoBehaviour
 
         if (!m_disableAutomaticButtonClickTracking)
         {
-            if (Input.GetMouseButtonUp(0) || (Input.touchCount > 0 && Input.GetTouch(0).phase == TouchPhase.Ended))
+            if (inputReleasedThisFrame())
             {
                 EventSystem eventSystem = EventSystem.current;
                 if (eventSystem != null)
@@ -136,13 +136,41 @@ public partial class KeewanoSDK : MonoBehaviour
             }
 
 #if UNITY_ANDROID
-            if (Input.GetKeyDown(KeyCode.Escape))
+            if (backButtonPressedThisFrame())
                 m_instance.m_dispatcher.ReportButtonClick("Android Device Back Button");
 #endif
         }
         checkInternetReachability();
     }
 
+
+    private static bool inputReleasedThisFrame()
+    {
+#if ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetMouseButtonUp(0) || (Input.touchCount > 0 && Input.GetTouch(0).phase == TouchPhase.Ended);
+#elif ENABLE_INPUT_SYSTEM
+        UnityEngine.InputSystem.Mouse mouse = UnityEngine.InputSystem.Mouse.current;
+        UnityEngine.InputSystem.Touchscreen touchscreen = UnityEngine.InputSystem.Touchscreen.current;
+        return (mouse != null && mouse.leftButton.wasReleasedThisFrame) ||
+               (touchscreen != null && touchscreen.primaryTouch.press.wasReleasedThisFrame);
+#else
+        return false;
+#endif
+    }
+
+#if UNITY_ANDROID
+    private static bool backButtonPressedThisFrame()
+    {
+#if ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetKeyDown(KeyCode.Escape);
+#elif ENABLE_INPUT_SYSTEM
+        UnityEngine.InputSystem.Keyboard keyboard = UnityEngine.InputSystem.Keyboard.current;
+        return keyboard != null && keyboard.escapeKey.wasPressedThisFrame;
+#else
+        return false;
+#endif
+    }
+#endif
 
     private void handleLogMessageReceivedThreaded(string condition, string stackTrace, LogType type)
     {

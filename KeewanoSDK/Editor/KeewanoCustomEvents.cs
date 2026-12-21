@@ -12,6 +12,8 @@ namespace Keewano.Internal
         Timestamp = 4,
         UnsignedShortVec2 = 5,
         PriceInUSDCents = 6,
+        Int = 7,
+        Float = 8,
     }
 
     [Serializable]
